@@ -110,7 +110,7 @@ for col, label, value in zip(st.columns(3), ["Total collected", "Total spent", "
 if "notice" in st.session_state:
     st.success(st.session_state.pop("notice"))
 
-def collections_page():
+def payment_form():
     st.subheader("Record a payment")
     with st.form("payment", clear_on_submit=True):
         member = st.selectbox("Member", MEMBERS)
@@ -119,10 +119,12 @@ def collections_page():
         paid_on = b.date_input("Payment date")
         if st.form_submit_button("Add payment", type="primary"):
             save_entry(member, paid_on.isoformat(), "", payment)
+
+def collections_page():
     st.subheader("Member collections")
     show_table(["Member", "Total paid"], ((name, money(value)) for name, value in paid.items()))
 
-def spending_page():
+def expense_form():
     st.subheader("Record an expense")
     with st.form("expense", clear_on_submit=True):
         note = st.text_input("What was it for?", placeholder="e.g. Bus fare")
@@ -131,6 +133,8 @@ def spending_page():
         spent_on = b.date_input("Expense date")
         if st.form_submit_button("Add expense", type="primary"):
             save_entry(None, spent_on.isoformat(), note, expense)
+
+def spending_page():
     st.subheader("Spending history")
     show_table(["Description", "Amount", "Date"],
                ((e["note"], money(e["paise"]), e["day"] or "Undated")
@@ -159,7 +163,23 @@ def history_page():
             save_entry(owner, day.isoformat() if day else None, memo, corrected, selected)
 
 
-page = st.navigation([st.Page(collections_page, title="Collections", default=True),
-                      st.Page(spending_page, title="Spending", url_path="spending"),
-                      st.Page(history_page, title="History & edits", url_path="history")], position="top")
+def admin_page():
+    st.subheader("Trip administrator")
+    payment, expense, corrections = st.tabs(["Add payment", "Add expense", "Edit entries"])
+    with payment:
+        payment_form()
+    with expense:
+        expense_form()
+    with corrections:
+        history_page()
+
+
+collections = st.Page(collections_page, title="Collections", default=True)
+spending = st.Page(spending_page, title="Spending", url_path="spending")
+admin = st.Page(admin_page, title="Admin", url_path="adminmani")
+page = st.navigation([collections, spending, admin], position="hidden")
+if page.url_path != admin.url_path:
+    left, right = st.columns(2)
+    left.page_link(collections, label="Collections")
+    right.page_link(spending, label="Spending")
 page.run()
