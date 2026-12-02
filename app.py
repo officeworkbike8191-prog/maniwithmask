@@ -13,6 +13,21 @@ MEMBERS = ("Chinna", "Palani", "Mathavan", "Mani", "Viji", "Siva", "Babu", "Sugu
 DB = Path(os.environ.get("SABARIMALAI_DB", Path(__file__).with_name("trip.sqlite3")))
 
 
+def execute(db, sql, params):
+    if not isinstance(db, sqlite3.Connection):
+        sql = sql.replace("?", "%s")
+    return db.execute(sql, params)
+
+
+def migrate_members(db):
+    db.execute("""CREATE TABLE members (name TEXT PRIMARY KEY, name_key TEXT UNIQUE NOT NULL,
+                  active INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL)""")
+    for index, name in enumerate(MEMBERS):
+        execute(db, "INSERT INTO members(name,name_key,sort_order) VALUES (?,?,?)",
+                (name, name.casefold(), index))
+    db.execute("ALTER TABLE entries ADD COLUMN removed INTEGER NOT NULL DEFAULT 0")
+
+
 def open_ledger():
     if os.environ.get("TRIP_DATABASE_URL"):
         import psycopg
@@ -31,6 +46,9 @@ def open_ledger():
                     ('Palani', 'Opening payment', 800000), ('Siva', 'Opening payment', 400000),
                     (NULL, 'Travels (van) advance', 200000)""")
                 db.execute("INSERT INTO trip_schema VALUES (2)")
+            if not db.execute("SELECT version FROM trip_schema WHERE version=3").fetchone():
+                migrate_members(db)
+                db.execute("INSERT INTO trip_schema VALUES (3)")
         return db
     db = sqlite3.connect(DB, timeout=10)
     db.row_factory = sqlite3.Row
@@ -47,6 +65,9 @@ def open_ledger():
         if db.execute("PRAGMA user_version").fetchone()[0] == 1:
             db.execute("INSERT INTO entries(note, paise) VALUES ('Travels (van) advance', 200000)")
             db.execute("PRAGMA user_version = 2")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 2:
+            migrate_members(db)
+            db.execute("PRAGMA user_version = 3")
     return db
 
 
@@ -71,12 +92,15 @@ def save_entry(member, day, note, amount, original=None):
         return
     values = (member, day, note.strip(), paise)
     with closing(open_ledger()) as db, db:
-        placeholder = "?" if isinstance(db, sqlite3.Connection) else "%s"
+        if member and (original is None or original["member"] != member):
+            if not execute(db, "SELECT 1 FROM members WHERE name=? AND active=1", (member,)).fetchone():
+                st.error("Choose an active member.")
+                return
         if original is None:
-            db.execute("INSERT INTO entries(member, day, note, paise) VALUES (?, ?, ?, ?)".replace("?", placeholder), values)
+            execute(db, "INSERT INTO entries(member, day, note, paise) VALUES (?, ?, ?, ?)", values)
         else:
-            changed = db.execute("""UPDATE entries SET member=?, day=?, note=?, paise=?, version=version+1
-                                    WHERE id=? AND version=?""".replace("?", placeholder), (*values, original["id"], original["version"]))
+            changed = execute(db, """UPDATE entries SET member=?, day=?, note=?, paise=?, version=version+1
+                                    WHERE id=? AND version=? AND removed=0""", (*values, original["id"], original["version"]))
             if changed.rowcount != 1:
                 st.error("This entry was updated elsewhere. Refresh before editing.")
                 return
@@ -92,17 +116,20 @@ if not os.environ.get("TRIP_DATABASE_URL"):
     except FileNotFoundError:
         pass
 st.title("Sabarimalai trip fund")
-st.caption("Swamiye Saranam Ayyappa · 10 members")
 with closing(open_ledger()) as connection:
-    entries = connection.execute("SELECT * FROM entries ORDER BY id DESC").fetchall()
+    active_members = [row["name"] for row in connection.execute(
+        "SELECT name FROM members WHERE active=1 ORDER BY sort_order, name")]
+    entries = connection.execute("SELECT * FROM entries WHERE removed=0 ORDER BY id DESC").fetchall()
 
-paid = dict.fromkeys(MEMBERS, 0)
+st.caption(f"Swamiye Saranam Ayyappa · {len(active_members)} members")
+paid = dict.fromkeys(active_members, 0)
 spent = 0
 for entry in entries:
     if entry["member"] is None:
         spent += entry["paise"]
     else:
-        paid[entry["member"]] += entry["paise"]
+        name = entry["member"]
+        paid[name] = paid.get(name, 0) + entry["paise"]
 received = sum(paid.values())
 for col, label, value in zip(st.columns(3), ["Total collected", "Total spent", "Cash balance"],
                              [received, spent, received - spent]):
@@ -112,8 +139,11 @@ if "notice" in st.session_state:
 
 def payment_form():
     st.subheader("Record a payment")
+    if not active_members:
+        st.info("Add a member before recording a payment.")
+        return
     with st.form("payment", clear_on_submit=True):
-        member = st.selectbox("Member", MEMBERS)
+        member = st.selectbox("Member", active_members)
         a, b = st.columns(2)
         payment = a.number_input("Amount received (₹)", 0.0, 100000000.0, step=100.0)
         paid_on = b.date_input("Payment date")
@@ -122,7 +152,8 @@ def payment_form():
 
 def collections_page():
     st.subheader("Member collections")
-    show_table(["Member", "Total paid"], ((name, money(value)) for name, value in paid.items()))
+    show_table(["Member", "Total paid"], ((name if name in active_members else f"{name} (former member)",
+                                           money(value)) for name, value in paid.items()))
 
 def expense_form():
     st.subheader("Record an expense")
@@ -142,6 +173,9 @@ def spending_page():
 
 def history_page():
     st.subheader("Transaction history")
+    if not entries:
+        st.info("No transactions recorded.")
+        return
     show_table(["Entry", "Date", "Type", "Member", "Amount", "Description"],
                ((e["id"], e["day"] or "Undated", "Payment" if e["member"] else "Expense",
                  e["member"] or "—", money(e["paise"]), e["note"]) for e in entries))
@@ -155,23 +189,62 @@ def history_page():
     with st.form(f"edit_{selected['id']}_{selected['version']}"):
         owner = None
         if selected["member"]:
-            owner = st.selectbox("Paid by", MEMBERS, index=MEMBERS.index(selected["member"]))
+            owners = list(dict.fromkeys([selected["member"], *active_members]))
+            owner = st.selectbox("Paid by", owners)
         corrected = st.number_input("Corrected amount (₹)", 0.0, 100000000.0, selected["paise"] / 100, step=1.0)
         day = st.date_input("Transaction date", date.fromisoformat(selected["day"]) if selected["day"] else None)
         memo = st.text_input("Description", value=selected["note"])
         if st.form_submit_button("Save correction"):
             save_entry(owner, day.isoformat() if day else None, memo, corrected, selected)
+    with st.form(f"remove_{selected['id']}_{selected['version']}"):
+        confirm = st.checkbox(f"Remove {entry_label(selected['id'])} from the totals")
+        if st.form_submit_button("Remove entry"):
+            if not confirm:
+                st.error("Tick the checkbox to confirm this removal.")
+                return
+            with closing(open_ledger()) as db, db:
+                changed = execute(db, """UPDATE entries SET removed=1, version=version+1
+                               WHERE id=? AND version=? AND removed=0""", (selected["id"], selected["version"]))
+            st.session_state.notice = "Entry removed." if changed.rowcount else "Entry changed. Check the history."
+            st.rerun()
+
+
+def manage_members():
+    with st.form("add_member", clear_on_submit=True):
+        name = " ".join(st.text_input("Member name", max_chars=80).split())
+        if st.form_submit_button("Add member"):
+            if not name:
+                st.error("Enter a member name.")
+                return
+            with closing(open_ledger()) as db, db:
+                result = execute(db, """INSERT INTO members(name, name_key, sort_order)
+                    VALUES (?, ?, (SELECT COALESCE(MAX(sort_order), -1)+1 FROM members))
+                    ON CONFLICT(name_key) DO UPDATE SET active=1 WHERE members.active=0""",
+                    (name, name.casefold()))
+            st.session_state.notice = "Member added." if result.rowcount else "Member is already on the list."
+            st.rerun()
+    if active_members:
+        with st.form("remove_member"):
+            name = st.selectbox("Member to remove", active_members, index=None)
+            st.caption("Past payments stay in the totals. Add the same name again to restore the member.")
+            if st.form_submit_button("Remove member") and name:
+                with closing(open_ledger()) as db, db:
+                    execute(db, "UPDATE members SET active=0 WHERE name=?", (name,))
+                st.session_state.notice = "Member removed from the active list."
+                st.rerun()
 
 
 def admin_page():
     st.subheader("Trip administrator")
-    payment, expense, corrections = st.tabs(["Add payment", "Add expense", "Edit entries"])
+    payment, expense, corrections, members = st.tabs(["Add payment", "Add expense", "Edit entries", "Members"])
     with payment:
         payment_form()
     with expense:
         expense_form()
     with corrections:
         history_page()
+    with members:
+        manage_members()
 
 
 collections = st.Page(collections_page, title="Collections", default=True)
