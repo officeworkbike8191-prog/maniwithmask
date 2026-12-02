@@ -280,7 +280,46 @@ spending = st.Page(spending_page, title="Spending", url_path="spending")
 admin = st.Page(admin_page, title="Admin", url_path="adminmani")
 page = st.navigation([collections, spending, admin], position="hidden")
 if page.url_path != admin.url_path:
+    st.html("""
+        <style>
+        .st-key-collections_current, .st-key-collections_link {
+            --ink: #185943; --tint: #e2f2e9;
+        }
+        .st-key-spending_current, .st-key-spending_link {
+            --ink: #803a21; --tint: #fae9dc;
+        }
+        :is(.st-key-collections_current, .st-key-spending_current,
+            .st-key-collections_link, .st-key-spending_link) {
+            background: var(--tint);
+            color: var(--ink);
+            border: 1px solid var(--ink);
+            border-radius: 0.75rem;
+            overflow: hidden;
+        }
+        :is(.st-key-collections_current, .st-key-spending_current) {
+            background: var(--ink);
+            color: white;
+        }
+        :is(.st-key-collections_current, .st-key-spending_current,
+            .st-key-collections_link, .st-key-spending_link) [data-testid="stPageLink"] :is(a, p, span) {
+            color: inherit;
+            background: transparent;
+            font-weight: 700;
+            font-size: 1.1rem;
+        }
+        [class*="st-key-collections_"] a, [class*="st-key-spending_"] a {
+            min-height: 3rem;
+            justify-content: center;
+        }
+        [class*="st-key-collections_"] a:focus-visible, [class*="st-key-spending_"] a:focus-visible {
+            outline: 2px solid currentColor;
+            outline-offset: -4px;
+        }
+        </style>
+    """)
     left, right = st.columns(2)
-    left.page_link(collections, label="Collections")
-    right.page_link(spending, label="Spending")
+    for column, destination in ((left, collections), (right, spending)):
+        state = "current" if page.url_path == destination.url_path else "link"
+        with column.container(key=f"{destination.title.lower()}_{state}"):
+            st.page_link(destination, label=destination.title, width="stretch")
 page.run()
