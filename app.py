@@ -1,7 +1,9 @@
 import os
 import sqlite3
+import hashlib
+import json
 from html import escape
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -75,6 +77,22 @@ def money(paise):
     return f"₹{Decimal(paise) / 100:,.2f}"
 
 
+@contextmanager
+def ledger_write():
+    with closing(open_ledger()) as db, db:
+        if isinstance(db, sqlite3.Connection):
+            db.execute("BEGIN IMMEDIATE")
+        else:
+            db.execute("SELECT pg_advisory_xact_lock(716093255)")
+        yield db
+
+
+# Used inside the write transaction too, so an old open form cannot change
+# a payment after its owner has been removed.
+EDITABLE = """removed=0 AND (member IS NULL OR EXISTS
+              (SELECT 1 FROM members WHERE name=entries.member AND active=1))"""
+
+
 def show_table(headers, rows):
     headings = "".join(f"<th>{escape(h)}</th>" for h in headers)
     body = []
@@ -91,16 +109,16 @@ def save_entry(member, day, note, amount, original=None):
         st.error("Enter a positive amount and give each expense a description.")
         return
     values = (member, day, note.strip(), paise)
-    with closing(open_ledger()) as db, db:
-        if member and (original is None or original["member"] != member):
+    with ledger_write() as db:
+        if member:
             if not execute(db, "SELECT 1 FROM members WHERE name=? AND active=1", (member,)).fetchone():
                 st.error("Choose an active member.")
                 return
         if original is None:
             execute(db, "INSERT INTO entries(member, day, note, paise) VALUES (?, ?, ?, ?)", values)
         else:
-            changed = execute(db, """UPDATE entries SET member=?, day=?, note=?, paise=?, version=version+1
-                                    WHERE id=? AND version=? AND removed=0""", (*values, original["id"], original["version"]))
+            changed = execute(db, f"""UPDATE entries SET member=?, day=?, note=?, paise=?, version=version+1
+                                    WHERE id=? AND version=? AND {EDITABLE}""", (*values, original["id"], original["version"]))
             if changed.rowcount != 1:
                 st.error("This entry was updated elsewhere. Refresh before editing.")
                 return
@@ -115,12 +133,18 @@ if not os.environ.get("TRIP_DATABASE_URL"):
         st.secrets.get("TRIP_DATABASE_URL")
     except FileNotFoundError:
         pass
-st.title("Sabarimalai trip fund")
+st.image(str(Path(__file__).with_name("trip-header.png")), width="stretch")
+st.title(":orange[Sabarimalai] :red[trip] :violet[fund]")
 with closing(open_ledger()) as connection:
+    connection.execute("BEGIN" if isinstance(connection, sqlite3.Connection)
+                       else "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
     active_members = [row["name"] for row in connection.execute(
         "SELECT name FROM members WHERE active=1 ORDER BY sort_order, name")]
     entries = connection.execute("SELECT * FROM entries WHERE removed=0 ORDER BY id DESC").fetchall()
 
+# Streamlit submits select-box positions. Discard submissions from an older
+# roster so that a shifted position cannot charge or remove a different person.
+roster_key = hashlib.sha256(json.dumps(active_members).encode()).hexdigest()
 st.caption(f"Swamiye Saranam Ayyappa · {len(active_members)} members")
 paid = dict.fromkeys(active_members, 0)
 spent = 0
@@ -142,7 +166,7 @@ def payment_form():
     if not active_members:
         st.info("Add a member before recording a payment.")
         return
-    with st.form("payment", clear_on_submit=True):
+    with st.form(f"payment_{roster_key}", clear_on_submit=True):
         member = st.selectbox("Member", active_members)
         a, b = st.columns(2)
         payment = a.number_input("Amount received (₹)", 0.0, 100000000.0, step=100.0)
@@ -152,8 +176,10 @@ def payment_form():
 
 def collections_page():
     st.subheader("Member collections")
-    show_table(["Member", "Total paid"], ((name if name in active_members else f"{name} (former member)",
-                                           money(value)) for name, value in paid.items()))
+    show_table(["Member", "Total paid"], ((name, money(paid[name])) for name in active_members))
+    past_payments = received - sum(paid[name] for name in active_members)
+    if past_payments:
+        st.caption(f"Total collected includes {money(past_payments)} received from former members.")
 
 def expense_form():
     st.subheader("Record an expense")
@@ -173,24 +199,24 @@ def spending_page():
 
 def history_page():
     st.subheader("Transaction history")
-    if not entries:
-        st.info("No transactions recorded.")
+    editable = [e for e in entries if e["member"] is None or e["member"] in active_members]
+    if not editable:
+        st.info("No active member payments or trip expenses to edit.")
         return
     show_table(["Entry", "Date", "Type", "Member", "Amount", "Description"],
                ((e["id"], e["day"] or "Undated", "Payment" if e["member"] else "Expense",
-                 e["member"] or "—", money(e["paise"]), e["note"]) for e in entries))
+                 e["member"] or "—", money(e["paise"]), e["note"]) for e in editable))
     st.subheader("Edit an entry")
-    by_id = {e["id"]: e for e in entries}
+    by_id = {e["id"]: e for e in editable}
     def entry_label(key):
         row = by_id[key]
         return f"#{key} · {row['member'] or row['note']} · {money(row['paise'])}"
 
     selected = by_id[st.selectbox("Entry to edit", list(by_id), format_func=entry_label)]
-    with st.form(f"edit_{selected['id']}_{selected['version']}"):
+    with st.form(f"edit_{selected['id']}_{selected['version']}_{roster_key}"):
         owner = None
         if selected["member"]:
-            owners = list(dict.fromkeys([selected["member"], *active_members]))
-            owner = st.selectbox("Paid by", owners)
+            owner = st.selectbox("Paid by", active_members, index=active_members.index(selected["member"]))
         corrected = st.number_input("Corrected amount (₹)", 0.0, 100000000.0, selected["paise"] / 100, step=1.0)
         day = st.date_input("Transaction date", date.fromisoformat(selected["day"]) if selected["day"] else None)
         memo = st.text_input("Description", value=selected["note"])
@@ -202,9 +228,9 @@ def history_page():
             if not confirm:
                 st.error("Tick the checkbox to confirm this removal.")
                 return
-            with closing(open_ledger()) as db, db:
-                changed = execute(db, """UPDATE entries SET removed=1, version=version+1
-                               WHERE id=? AND version=? AND removed=0""", (selected["id"], selected["version"]))
+            with ledger_write() as db:
+                changed = execute(db, f"""UPDATE entries SET removed=1, version=version+1
+                               WHERE id=? AND version=? AND {EDITABLE}""", (selected["id"], selected["version"]))
             st.session_state.notice = "Entry removed." if changed.rowcount else "Entry changed. Check the history."
             st.rerun()
 
@@ -216,7 +242,7 @@ def manage_members():
             if not name:
                 st.error("Enter a member name.")
                 return
-            with closing(open_ledger()) as db, db:
+            with ledger_write() as db:
                 result = execute(db, """INSERT INTO members(name, name_key, sort_order)
                     VALUES (?, ?, (SELECT COALESCE(MAX(sort_order), -1)+1 FROM members))
                     ON CONFLICT(name_key) DO UPDATE SET active=1 WHERE members.active=0""",
@@ -224,12 +250,14 @@ def manage_members():
             st.session_state.notice = "Member added." if result.rowcount else "Member is already on the list."
             st.rerun()
     if active_members:
-        with st.form("remove_member"):
+        with st.form(f"remove_member_{roster_key}"):
             name = st.selectbox("Member to remove", active_members, index=None)
             st.caption("Past payments stay in the totals. Add the same name again to restore the member.")
             if st.form_submit_button("Remove member") and name:
-                with closing(open_ledger()) as db, db:
-                    execute(db, "UPDATE members SET active=0 WHERE name=?", (name,))
+                with ledger_write() as db:
+                    changed = execute(db, "UPDATE members SET active=0 WHERE name=? AND active=1", (name,))
+                    if changed.rowcount:
+                        execute(db, "UPDATE entries SET version=version+1 WHERE member=? AND removed=0", (name,))
                 st.session_state.notice = "Member removed from the active list."
                 st.rerun()
 
