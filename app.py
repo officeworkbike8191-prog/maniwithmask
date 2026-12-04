@@ -1,4 +1,7 @@
 import os
+import csv
+import io
+import tempfile
 import sqlite3
 import hashlib
 import json
@@ -30,6 +33,39 @@ def migrate_members(db):
     db.execute("ALTER TABLE entries ADD COLUMN removed INTEGER NOT NULL DEFAULT 0")
 
 
+def refresh_dates_csv(db):
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(("entry_id", "date"))
+    for entry in db.execute("SELECT id, day FROM entries WHERE removed=0 ORDER BY id"):
+        writer.writerow((entry["id"], entry["day"]))
+    execute(db, """INSERT INTO trip_files(name, contents) VALUES ('transaction-dates.csv', ?)
+                   ON CONFLICT(name) DO UPDATE SET contents=excluded.contents""", (output.getvalue(),))
+
+
+def migrate_dates(db):
+    db.execute("CREATE TABLE trip_files(name TEXT PRIMARY KEY, contents TEXT NOT NULL)")
+    refresh_dates_csv(db)
+
+
+def read_dates_csv(db):
+    return db.execute("SELECT contents FROM trip_files WHERE name='transaction-dates.csv'").fetchone()["contents"]
+
+
+def sync_local_dates_file(db):
+    # The committed CSV in SQLite can recreate this copy after an interrupted write.
+    path = DB.with_name(DB.stem + "-dates.csv")
+    data = read_dates_csv(db).encode("utf-8")
+    if path.exists() and path.read_bytes() == data:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        temp.write(data)
+    try:
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
 def open_ledger():
     if os.environ.get("TRIP_DATABASE_URL"):
         import psycopg
@@ -51,6 +87,9 @@ def open_ledger():
             if not db.execute("SELECT version FROM trip_schema WHERE version=3").fetchone():
                 migrate_members(db)
                 db.execute("INSERT INTO trip_schema VALUES (3)")
+            if not db.execute("SELECT version FROM trip_schema WHERE version=4").fetchone():
+                migrate_dates(db)
+                db.execute("INSERT INTO trip_schema VALUES (4)")
         return db
     db = sqlite3.connect(DB, timeout=10)
     db.row_factory = sqlite3.Row
@@ -70,6 +109,10 @@ def open_ledger():
         if db.execute("PRAGMA user_version").fetchone()[0] == 2:
             migrate_members(db)
             db.execute("PRAGMA user_version = 3")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 3:
+            migrate_dates(db)
+            db.execute("PRAGMA user_version = 4")
+        sync_local_dates_file(db)
     return db
 
 
@@ -104,6 +147,9 @@ def show_table(headers, rows):
 
 
 def save_entry(member, day, note, amount, original=None):
+    if not day:
+        st.error("Choose the transaction date before saving.")
+        return
     paise = int((Decimal(str(amount)) * 100).quantize(Decimal("1")))
     if paise <= 0 or (member is None and not note.strip()):
         st.error("Enter a positive amount and give each expense a description.")
@@ -122,6 +168,7 @@ def save_entry(member, day, note, amount, original=None):
             if changed.rowcount != 1:
                 st.error("This entry was updated elsewhere. Refresh before editing.")
                 return
+        refresh_dates_csv(db)
     st.session_state.notice = "Entry saved."
     st.rerun()
 
@@ -140,7 +187,10 @@ with closing(open_ledger()) as connection:
                        else "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
     active_members = [row["name"] for row in connection.execute(
         "SELECT name FROM members WHERE active=1 ORDER BY sort_order, name")]
-    entries = connection.execute("SELECT * FROM entries WHERE removed=0 ORDER BY id DESC").fetchall()
+    date_file = read_dates_csv(connection)
+    dates = {int(row["entry_id"]): row["date"] for row in csv.DictReader(io.StringIO(date_file))}
+    entries = [dict(row, day=dates[row["id"]]) for row in connection.execute(
+        "SELECT * FROM entries WHERE removed=0 ORDER BY id DESC")]
 
 # Streamlit submits select-box positions. Discard submissions from an older
 # roster so that a shifted position cannot charge or remove a different person.
@@ -172,7 +222,7 @@ def payment_form():
         payment = a.number_input("Amount received (₹)", 0.0, 100000000.0, step=100.0)
         paid_on = b.date_input("Payment date")
         if st.form_submit_button("Add payment", type="primary"):
-            save_entry(member, paid_on.isoformat(), "", payment)
+            save_entry(member, paid_on.isoformat() if paid_on else None, "", payment)
 
 def collections_page():
     st.subheader("Member collections")
@@ -180,6 +230,9 @@ def collections_page():
     past_payments = received - sum(paid[name] for name in active_members)
     if past_payments:
         st.caption(f"Total collected includes {money(past_payments)} received from former members.")
+    st.subheader("Payment history")
+    show_table(["Date", "Member", "Amount"], ((e["day"] or "Undated", e["member"], money(e["paise"]))
+               for e in entries if e["member"] in active_members))
 
 def expense_form():
     st.subheader("Record an expense")
@@ -189,7 +242,7 @@ def expense_form():
         expense = a.number_input("Amount spent (₹)", 0.0, 100000000.0, step=100.0)
         spent_on = b.date_input("Expense date")
         if st.form_submit_button("Add expense", type="primary"):
-            save_entry(None, spent_on.isoformat(), note, expense)
+            save_entry(None, spent_on.isoformat() if spent_on else None, note, expense)
 
 def spending_page():
     st.subheader("Spending history")
@@ -231,6 +284,8 @@ def history_page():
             with ledger_write() as db:
                 changed = execute(db, f"""UPDATE entries SET removed=1, version=version+1
                                WHERE id=? AND version=? AND {EDITABLE}""", (selected["id"], selected["version"]))
+                if changed.rowcount:
+                    refresh_dates_csv(db)
             st.session_state.notice = "Entry removed." if changed.rowcount else "Entry changed. Check the history."
             st.rerun()
 
@@ -264,6 +319,7 @@ def manage_members():
 
 def admin_page():
     st.subheader("Trip administrator")
+    st.download_button("Download transaction dates (CSV)", date_file, "transaction-dates.csv", "text/csv")
     payment, expense, corrections, members = st.tabs(["Add payment", "Add expense", "Edit entries", "Members"])
     with payment:
         payment_form()
